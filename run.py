@@ -1,210 +1,106 @@
-"""
-Точка входа для запуска приложения Password Manager.
-
-Приложение работает как локальный сервер и показывает иконку в системном трее
-Windows: через неё можно открыть интерфейс в браузере или завершить работу.
-Сборка без консольного окна: build.bat (PyInstaller, ключ --noconsole).
-"""
-# pyinstaller --noconfirm --clean --onefile --noconsole --name PasswordManager --icon "assets/icon.ico" --add-data "static;static" --add-data "assets;assets" --collect-submodules uvicorn run.py
-
 import logging
-import logging.handlers
+from logging.handlers import RotatingFileHandler
 import socket
 import sys
 import threading
 import webbrowser
-from contextlib import asynccontextmanager
 
 import uvicorn
-from fastapi import FastAPI
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import HOST, ICON_PATH, LOG_FILE, PORT, STATIC_DIR
 from app.routers import api
-from app.storage import initialize_files
 from app.tray import TrayIcon, show_message
 
-# Браузер открываем только при обычном запуске (python run.py или EXE),
-# но не при импорте модуля сервером разработки.
-_OPEN_BROWSER = __name__ == "__main__"
+AUTHORITY = f"localhost:{PORT}"
+ORIGIN = f"http://{AUTHORITY}"
 
-logger = logging.getLogger(__name__)
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+app.include_router(api.router)
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
-def _configure_logging() -> None:
-    """
-    Логирование в файл рядом с приложением и в консоль, если она есть.
+@app.middleware("http")
+async def local_requests(request: Request, call_next):
+    if request.client is None or request.client.host != HOST:
+        return JSONResponse({"detail": "Local connections only"}, status_code=403)
+    authority = request.headers.get("host")
+    if authority == f"{HOST}:{PORT}" and request.method in {"GET", "HEAD"} and request.url.path == "/":
+        return RedirectResponse(f"{ORIGIN}/")
+    if authority != AUTHORITY or request.headers.get("origin", ORIGIN) != ORIGIN:
+        return JSONResponse({"detail": "Use localhost"}, status_code=403)
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    )
+    return response
 
-    В сборке без консоли sys.stderr равен None, поэтому вывод в него не добавляем.
-    """
-    handlers: list[logging.Handler] = []
 
+@app.get("/")
+async def root():
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/favicon.ico")
+async def favicon():
+    return FileResponse(STATIC_DIR / "favicon.ico")
+
+
+def open_browser():
+    webbrowser.open(f"{ORIGIN}/")
+
+
+def main():
+    handlers = [logging.StreamHandler(sys.stderr)] if sys.stderr else []
     try:
-        handlers.append(
-            logging.handlers.RotatingFileHandler(
-                LOG_FILE,
-                maxBytes=1_000_000,
-                backupCount=2,
-                encoding="utf-8",
-            )
-        )
+        handlers.append(RotatingFileHandler(
+            LOG_FILE, maxBytes=1_000_000, backupCount=2, encoding="utf-8",
+        ))
     except OSError:
         pass
+    logging.basicConfig(level=logging.INFO, handlers=handlers)
 
-    if sys.stderr is not None:
-        handlers.append(logging.StreamHandler(sys.stderr))
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-        handlers=handlers,
-        force=True,
-    )
-
-
-def _port_in_use(port: int) -> bool:
-    """Проверяет, занят ли порт (например, уже запущенным экземпляром)."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         try:
-            sock.bind((HOST, port))
+            listener.bind((HOST, PORT))
+            listener.listen()
         except OSError:
-            return True
-    return False
+            show_message("PassReader", f"Порт {PORT} уже занят.", error=True)
+            return
+
+        server = uvicorn.Server(uvicorn.Config(
+            app, host=HOST, port=PORT, proxy_headers=False, access_log=False,
+            log_config=None, ws="none",
+        ))
+        tray = None
+        if TrayIcon.is_supported():
+            tray = TrayIcon(
+                icon_path=ICON_PATH, tooltip=f"PassReader | {ORIGIN}",
+                on_open=open_browser, on_exit=lambda: setattr(server, "should_exit", True),
+            )
+            tray.start()
+
+        def open_when_ready():
+            if server.started and not server.should_exit:
+                open_browser()
+            elif not server.should_exit:
+                timer = threading.Timer(0.1, open_when_ready)
+                timer.daemon = True
+                timer.start()
+
+        try:
+            open_when_ready()
+            server.run(sockets=[listener])
+        finally:
+            server.should_exit = True
+            if tray:
+                tray.stop()
 
 
-def _open_browser() -> None:
-    """Открывает браузер после старта сервера."""
-    try:
-        webbrowser.open(f"http://127.0.0.1:{PORT}/")
-        logger.info("Browser opened automatically")
-    except Exception as e:
-        logger.warning(f"Could not open browser: {e}")
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """
-    Контекстный менеджер для управления жизненным циклом приложения.
-    """
-    # Инициализация файлов
-    initialize_files()
-    logger.info("Password Manager started: http://127.0.0.1:%s/", PORT)
-
-    if _OPEN_BROWSER:
-        # Небольшая задержка, чтобы сервер успел начать принимать соединения.
-        timer = threading.Timer(1.0, _open_browser)
-        timer.daemon = True
-        timer.start()
-
-    yield  # Приложение работает
-
-    logger.info("Shutting down...")
-
-
-# Создание FastAPI приложения
-app = FastAPI(
-    title="Password Manager",
-    description="Менеджер паролей с шифрованием данных",
-    version="2.0",
-    lifespan=lifespan
-)
-
-# Подключение роутеров
-app.include_router(api.router)
-
-# Подключение статических файлов
-if STATIC_DIR.exists():
-    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
-
-@app.get("/favicon.ico", include_in_schema=False)
-async def favicon():
-    """Отдаёт favicon из static/, с SVG-заглушкой на случай его отсутствия."""
-    icon_path = STATIC_DIR / "favicon.ico"
-    if icon_path.exists():
-        return FileResponse(icon_path, media_type="image/x-icon")
-
-    svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><text y=".9em" font-size="90">🔑</text></svg>'
-    return Response(content=svg, media_type="image/svg+xml")
-
-
-@app.get("/", response_class=HTMLResponse)
-def root():
-    """
-    Главная страница приложения.
-    """
-    index_html = STATIC_DIR / "index.html"
-    try:
-        html_content = index_html.read_text(encoding="utf-8")
-        return HTMLResponse(content=html_content)
-    except FileNotFoundError:
-        logger.error("index.html not found: %s", index_html)
-        return HTMLResponse(
-            content=f"<html><body><h1>Error: HTML file not found</h1><p>Expected at: {index_html}</p></body></html>",
-            status_code=404
-        )
-    except OSError as e:
-        logger.error("Error serving HTML: %s", e)
-        return HTMLResponse(
-            content="<html><body><h1>Error loading HTML</h1></body></html>",
-            status_code=500
-        )
-
-
-def main() -> None:
-    """Запускает сервер и иконку в системном трее."""
-    _configure_logging()
-
-    logger.info("=" * 60)
-    logger.info("Starting Password Manager v2.0")
-    logger.info("=" * 60)
-
-    if _port_in_use(PORT):
-        message = (
-            f"Порт {PORT} уже занят.\n\n"
-            "Скорее всего, Password Manager уже запущен — "
-            "проверьте значок в системном трее."
-        )
-        logger.error(message)
-        show_message("Password Manager", message, error=True)
-        return
-
-    # Запуск сервера.
-    # Передаём объект приложения, а не строку "run:app": в onefile-сборке
-    # повторный импорт модуля не нужен и может привести к двойной инициализации.
-    # log_config=None: сообщения uvicorn идут в наши обработчики (файл + консоль).
-    config = uvicorn.Config(
-        app,
-        host=HOST,
-        port=PORT,
-        log_level="info",
-        log_config=None,
-    )
-    server = uvicorn.Server(config)
-
-    tray = None
-    if TrayIcon.is_supported():
-        tray = TrayIcon(
-            icon_path=ICON_PATH,
-            tooltip=f"Password Manager — http://127.0.0.1:{PORT}/",
-            on_open=lambda: webbrowser.open(f"http://127.0.0.1:{PORT}/"),
-            on_exit=lambda: setattr(server, "should_exit", True),
-        )
-        if not tray.start():
-            logger.warning("Tray icon is unavailable, running without it")
-            tray = None
-
-    try:
-        server.run()
-    except KeyboardInterrupt:
-        logger.info("Interrupted by user")
-    finally:
-        if tray is not None:
-            tray.stop()
-        logger.info("Password Manager stopped")
-
-
-# Точка входа
 if __name__ == "__main__":
     main()

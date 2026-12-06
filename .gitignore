@@ -52,3 +52,6 @@ result.json
 .orchestra
 
 .gigacode/
+
+dict/
+passwords.json.tmp

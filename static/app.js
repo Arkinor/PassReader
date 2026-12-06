@@ -1,679 +1,438 @@
-// Password Manager v2.0 - Simplified Frontend
+'use strict';
 
-let passwords = [];
-let encryptKey = '';
+const $ = id => document.getElementById(id);
+const fields = {
+    name: 'Название', login: 'Логин', password: 'Пароль',
+    email: 'Почта', group: 'Группа', comment: 'Примечание',
+};
+const editor = $('editor');
+const form = $('edit-form');
+let key = '';
+let revision = '';
+let records = [];
+const collator = new Intl.Collator('ru', { numeric: true, sensitivity: 'base' });
+let sortField = '';
+let sortDirection = 1;
+let editing = null;
+let busy = false;
+let noticeTimer;
 
-// ========== Ключ шифрования ==========
-
-function getEncryptKey() {
-    return encryptKey;
+function element(tag, value = '', className = '') {
+    const node = document.createElement(tag);
+    node.textContent = value;
+    node.className = className;
+    return node;
 }
 
-function setEncryptKey(key) {
-    encryptKey = key || '';
-    updateKeyStatus(!!key);
+function button(label, action, className = '') {
+    const node = element('button', label, className);
+    node.type = 'button';
+    node.addEventListener('click', action);
+    return node;
 }
 
-function updateKeyStatus(active) {
-    const el = document.getElementById('keyStatus');
-    if (active) {
-        el.className = 'key-status active';
-        el.innerHTML = '🔐 Ключ установлен';
-    } else {
-        el.className = 'key-status inactive';
-        el.innerHTML = '🔓 Ключ не установлен';
-    }
+function notice(message) {
+    $('status').textContent = message;
+    $('status').hidden = false;
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => { $('status').hidden = true; }, 5000);
 }
 
-function openKeyModal() {
-    document.getElementById('keyModal').classList.add('active');
-    document.getElementById('modalKeyInput').focus();
-}
-
-function closeKeyModal() {
-    document.getElementById('keyModal').classList.remove('active');
-}
-
-function toggleKeyVisibility(btn) {
-    const input = document.getElementById('modalKeyInput');
-    if (!btn) return;
-    if (input.type === 'password') {
-        input.type = 'text';
-        btn.textContent = '🙈';
-    } else {
-        input.type = 'password';
-        btn.textContent = '👁️';
-    }
-}
-
-async function saveKey() {
-    const key = document.getElementById('modalKeyInput').value.trim();
-    if (!key) {
-        showSaveNotification('⚠️ Введите мастер-ключ');
-        document.getElementById('modalKeyInput').focus();
-        return;
-    }
-    setEncryptKey(key);
-    closeKeyModal();
-    showSaveNotification('🔐 Ключ сохранён');
-    loadPasswords();
-}
-
-// ========== Утилиты ==========
-
-function showSaveNotification(text) {
-    const n = document.getElementById('saveNotification');
-    if (text) {
-        n.textContent = text;
-    } else {
-        n.textContent = '✅ Сохранено';
-    }
-    n.style.display = 'block';
-    setTimeout(() => { n.style.display = 'none'; }, 3000);
-}
-
-function copyToClipboard(text) {
-    if (!text) return;
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(() => {
-            showSaveNotification('📋 Скопировано');
-        }).catch(() => {
-            fallbackCopy(text);
-        });
-    } else {
-        fallbackCopy(text);
-    }
-}
-
-function fallbackCopy(text) {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.left = '-9999px';
-    document.body.appendChild(ta);
-    ta.select();
+async function task(action) {
+    if (busy) return;
+    busy = true;
+    const controls = [...document.querySelectorAll('button, input, textarea, select')];
+    controls.forEach(control => { control.disabled = true; });
     try {
-        document.execCommand('copy');
-        showSaveNotification('📋 Скопировано');
-    } catch (e) {
-        // ignore
-    }
-    document.body.removeChild(ta);
-}
-
-function escapeHtml(text) {
-    if (!text) return '';
-    return String(text)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#x27;');
-}
-
-function passwordField(value, id) {
-    if (!value) {
-        return '<span class="no-auth">—</span>';
-    }
-    const escaped = escapeHtml(value);
-    return `
-        <div class="password-field">
-            <input type="password" id="${id}" class="password-input" value="${escaped}" readonly>
-            <button type="button" class="field-btn" onclick="togglePassword(this)" title="Показать/скрыть" aria-label="Показать или скрыть пароль">👁️</button>
-            <button type="button" class="field-btn field-copy" data-copy-source="${id}" onclick="copyFromSource(this)" title="Скопировать" aria-label="Скопировать пароль">📋</button>
-        </div>
-    `;
-}
-
-function copyFromSource(btn) {
-    const sourceId = btn.dataset.copySource;
-    if (sourceId) {
-        const input = document.getElementById(sourceId);
-        if (input) {
-            const wasPassword = input.type === 'password';
-            if (wasPassword) input.type = 'text';
-            copyToClipboard(input.value);
-            if (wasPassword) input.type = 'password';
-            return;
-        }
-    }
-    const text = btn.dataset.copyText || '';
-    if (text) copyToClipboard(text);
-}
-
-function togglePassword(btn) {
-    const inp = btn.previousElementSibling;
-    if (inp.type === 'password') {
-        inp.type = 'text';
-        btn.textContent = '🙈';
-    } else {
-        inp.type = 'password';
-        btn.textContent = '👁️';
-    }
-}
-
-// ========== Менеджер паролей ==========
-
-async function loadPasswords() {
-    const key = getEncryptKey();
-    if (!key) {
-        // Без ключа сервер вернёт только шифротекст — просим ключ сразу.
-        openKeyModal();
-        return;
-    }
-
-    const refreshBtn = document.getElementById('refreshPasswordsBtn');
-    const originalText = refreshBtn ? refreshBtn.innerHTML : '';
-    if (refreshBtn) {
-        refreshBtn.innerHTML = '⏳ Загрузка...';
-        refreshBtn.disabled = true;
-    }
-
-    try {
-        const headers = { 'X-Encrypt-Key': key };
-
-        const resp = await fetch('/api/passwords', {
-            headers,
-            cache: 'no-cache'
-        });
-
-        if (!resp.ok) {
-            let detail = '';
-            try {
-                const errorBody = await resp.json();
-                detail = errorBody && errorBody.detail ? String(errorBody.detail) : '';
-            } catch (e) {
-                // тело ответа не JSON — используем статус
-            }
-            if (resp.status === 400) {
-                throw new Error('Неверный ключ шифрования или повреждённые данные');
-            }
-            throw new Error(detail || ('Ошибка сервера: ' + resp.status));
-        }
-
-        const data = await resp.json();
-        passwords = Array.isArray(data) ? data : [];
-
-        updateGroupsDatalist();
-        renderPasswords();
-    } catch (e) {
-        console.error('Error loading passwords:', e);
-        passwords = [];
-        const tbody = document.getElementById('passwordsBody');
-        if (tbody) {
-            tbody.innerHTML = `<tr><td colspan="7" class="empty-state error">❌ ${escapeHtml(e.message || 'Ошибка загрузки паролей')}</td></tr>`;
-        }
-        const noResults = document.getElementById('noResults');
-        if (noResults) noResults.hidden = true;
-        updateGroupsDatalist();
-    } finally {
-        if (refreshBtn) {
-            refreshBtn.innerHTML = originalText;
-            refreshBtn.disabled = false;
-        }
-    }
-}
-
-function renderPasswords() {
-    const tbody = document.getElementById('passwordsBody');
-    if (!tbody) return;
-
-    if (passwords.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" class="empty-state">Нет записей. Добавьте пароль.</td></tr>';
-        const noResults = document.getElementById('noResults');
-        if (noResults) noResults.hidden = true;
-        return;
-    }
-
-    let html = '';
-    passwords.forEach((p, index) => {
-        const name = escapeHtml(p.name || '');
-        const login = escapeHtml(p.login || '');
-        const email = escapeHtml(p.email || '');
-        const password = p.password || '';
-        const comment = escapeHtml(p.comment || '');
-        const groupRaw = p.group || '';
-        const group = escapeHtml(groupRaw);
-
-        const copyBtn = (text) => text ? `<button type="button" class="field-btn field-copy" data-copy-text="${escapeHtml(text)}" onclick="copyFromSource(this)" title="Скопировать" aria-label="Скопировать значение">📋</button>` : '';
-
-        html += `
-            <tr data-index="${index}">
-                <td data-col="name"><div class="clickable-cell" title="${name}">${name}${copyBtn(p.name || '')}</div></td>
-                <td data-col="login"><div class="clickable-cell" title="${login}">${login}${copyBtn(p.login || '')}</div></td>
-                <td data-col="email"><div class="clickable-cell" title="${email}">${email || '<span class="no-auth">—</span>'}${copyBtn(p.email || '')}</div></td>
-                <td data-col="password">${passwordField(password, 'pwd-pw-' + index)}</td>
-                <td data-col="comment"><div class="clickable-cell" title="${comment}">${comment}${copyBtn(p.comment || '')}</div></td>
-                <td data-col="group"><div class="clickable-cell" title="${group}">${group ? `<span class="group-name">${group}</span>` : '<span class="no-auth">—</span>'}${copyBtn(groupRaw)}</div></td>
-                <td class="actions-cell" data-col="actions">
-                    <button class="btn btn-sm btn-primary" onclick="editPassword(${index})" title="Редактировать" aria-label="Редактировать запись">✏️</button>
-                    <button class="btn btn-sm btn-danger" onclick="deletePassword(${index})" title="Удалить" aria-label="Удалить запись">🗑️</button>
-                </td>
-            </tr>
-        `;
-    });
-
-    tbody.innerHTML = html;
-    applyPasswordFilter();
-}
-
-function applyPasswordFilter() {
-    const searchInput = document.getElementById('passwordSearchInput');
-    const query = searchInput ? searchInput.value.trim().toLowerCase() : '';
-    const tbody = document.getElementById('passwordsBody');
-    if (!tbody) return;
-
-    const rows = tbody.querySelectorAll('tr[data-index]');
-    let visibleCount = 0;
-
-    rows.forEach(row => {
-        if (!query) {
-            row.style.display = '';
-            visibleCount++;
-            return;
-        }
-        let text = '';
-        row.querySelectorAll('td:not(.actions-cell)').forEach(td => {
-            text += ' ' + (td.textContent || '');
-        });
-        const matches = text.toLowerCase().includes(query);
-        row.style.display = matches ? '' : 'none';
-        if (matches) visibleCount++;
-    });
-
-    const noResults = document.getElementById('noResults');
-    if (noResults) {
-        noResults.hidden = !(query && rows.length > 0 && visibleCount === 0);
-    }
-}
-
-// ========== Модальное окно паролей ==========
-
-function openPasswordModal() {
-    document.getElementById('passwordModal').classList.add('active');
-    document.getElementById('passwordModalNameInput').focus();
-}
-
-function closePasswordModal() {
-    document.getElementById('passwordModal').classList.remove('active');
-}
-
-function togglePasswordModalVisibility(btn) {
-    const input = document.getElementById('passwordModalValueInput');
-    if (!btn) return;
-    if (input.type === 'password') {
-        input.type = 'text';
-        btn.textContent = '🙈';
-    } else {
-        input.type = 'password';
-        btn.textContent = '👁️';
-    }
-}
-
-function showPasswordForm() {
-    document.getElementById('passwordModalEditIndex').value = '-1';
-    document.getElementById('passwordModalTitle').textContent = '🔑 Новая запись';
-    document.getElementById('passwordModalNameInput').value = '';
-    document.getElementById('passwordModalLoginInput').value = '';
-    document.getElementById('passwordModalValueInput').value = '';
-    document.getElementById('passwordModalEmailInput').value = '';
-    document.getElementById('passwordModalCommentInput').value = '';
-    document.getElementById('passwordModalGroupInput').value = '';
-    openPasswordModal();
-}
-
-function editPassword(i) {
-    const p = passwords[i];
-    if (!p) return;
-
-    document.getElementById('passwordModalEditIndex').value = i;
-    document.getElementById('passwordModalTitle').textContent = '✏️ Редактирование записи';
-    document.getElementById('passwordModalNameInput').value = p.name || '';
-    document.getElementById('passwordModalLoginInput').value = p.login || '';
-    document.getElementById('passwordModalValueInput').value = p.password || '';
-    document.getElementById('passwordModalEmailInput').value = p.email || '';
-    document.getElementById('passwordModalCommentInput').value = p.comment || '';
-    document.getElementById('passwordModalGroupInput').value = p.group || '';
-    openPasswordModal();
-}
-
-async function savePasswordModal() {
-    const key = getEncryptKey();
-    if (!key) {
-        alert('Установите ключ шифрования');
-        openKeyModal();
-        return;
-    }
-
-    const name = document.getElementById('passwordModalNameInput').value.trim();
-    if (!name) {
-        alert('Введите название записи');
-        document.getElementById('passwordModalNameInput').focus();
-        return;
-    }
-
-    const idx = parseInt(document.getElementById('passwordModalEditIndex').value);
-    const group = document.getElementById('passwordModalGroupInput').value.trim();
-
-    const newItem = {
-        name: name,
-        login: document.getElementById('passwordModalLoginInput').value.trim(),
-        password: document.getElementById('passwordModalValueInput').value,
-        email: document.getElementById('passwordModalEmailInput').value.trim(),
-        comment: document.getElementById('passwordModalCommentInput').value.trim(),
-        group: group,
-        _index: idx >= 0 ? idx : null
-    };
-
-    try {
-        const resp = await fetch('/api/passwords/item', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'X-Encrypt-Key': key
-            },
-            body: JSON.stringify(newItem)
-        });
-
-        if (resp.ok) {
-            showSaveNotification('✅ Запись сохранена');
-            closePasswordModal();
-            await loadPasswords();
-        } else {
-            let detail = '';
-            try {
-                const errorBody = await resp.json();
-                detail = errorBody && errorBody.detail ? String(errorBody.detail) : '';
-            } catch (e) {
-                // ignore
-            }
-            alert('Ошибка сохранения: ' + (detail || resp.status));
-        }
+        await action();
     } catch (error) {
-        alert('Ошибка сети при сохранении: ' + error.message);
-    }
-}
-
-// ========== Удаление пароля ==========
-
-async function deletePassword(i) {
-    const item = passwords[i];
-    const label = item && item.name ? `«${item.name}»` : 'эту запись';
-    if (!confirm(`Удалить ${label}?`)) return;
-
-    const key = getEncryptKey();
-    if (!key) {
-        alert('Ключ шифрования не установлен');
-        return;
-    }
-
-    try {
-        const resp = await fetch('/api/passwords', {
-            method: 'DELETE',
-            headers: {
-                'Content-Type': 'application/json',
-                'X-Encrypt-Key': key
-            },
-            body: JSON.stringify({ index: i })
-        });
-
-        if (resp.ok) {
-            showSaveNotification('🗑️ Запись удалена');
-            await loadPasswords();
-        } else {
-            alert('Ошибка удаления: ' + resp.status);
-        }
-    } catch (error) {
-        alert('Ошибка сети при удалении: ' + error.message);
-    }
-}
-
-// ========== Группы (datalist автодополнение) ==========
-
-function updateGroupsDatalist() {
-    const existing = new Set();
-    passwords.forEach(p => {
-        if (p.group && p.group.trim()) {
-            existing.add(p.group.trim());
-        }
-    });
-    const dl = document.getElementById('groupsList');
-    if (!dl) return;
-    dl.innerHTML = '';
-    existing.forEach(name => {
-        const opt = document.createElement('option');
-        opt.value = name;
-        dl.appendChild(opt);
-    });
-}
-
-// ========== Экспорт/Импорт ==========
-
-function setLoading(buttonId, isLoading, statusText = '') {
-    try {
-        const btn = document.getElementById(buttonId);
-        const statusEl = document.getElementById('jsonLoadingStatus');
-        if (btn) {
-            if (isLoading) {
-                btn.classList.add('loading');
-                btn.disabled = true;
-            } else {
-                btn.classList.remove('loading');
-                btn.disabled = false;
-            }
-        }
-        if (statusEl) {
-            if (isLoading) {
-                statusEl.style.display = 'flex';
-                const span = statusEl.querySelector('span');
-                if (span && statusText) {
-                    span.textContent = statusText;
-                }
-            } else {
-                statusEl.style.display = 'none';
-            }
-        }
-    } catch (e) {
-        console.warn('Error in setLoading:', e);
-    }
-}
-
-async function exportPasswordsJson() {
-    const key = getEncryptKey();
-    if (!key) {
-        alert('Для выгрузки паролей в JSON необходим установленный ключ шифрования');
-        openKeyModal();
-        return;
-    }
-
-    setLoading('exportJsonBtn', true, 'Выгрузка паролей...');
-
-    try {
-        const headers = { 'X-Encrypt-Key': key };
-        const resp = await fetch('/api/passwords', { headers });
-        if (!resp.ok) {
-            throw new Error(resp.status === 400 ? 'Неверный ключ шифрования' : 'Ошибка сервера: ' + resp.status);
-        }
-        const decryptedPasswords = await resp.json();
-
-        const jsonData = JSON.stringify(decryptedPasswords, null, 2);
-        const blob = new Blob([jsonData], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = 'passwords.json';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-
-        showSaveNotification('💾 Экспорт завершён');
-    } catch (e) {
-        console.error('Error exporting passwords:', e);
-        alert('❌ Ошибка при выгрузке паролей');
+        if (editor.open) alert(error.message);
+        else notice(error.message);
     } finally {
-        setLoading('exportJsonBtn', false);
+        controls.forEach(control => { control.disabled = false; });
+        busy = false;
     }
 }
 
-function importPasswordsJson() {
-    const key = getEncryptKey();
-    if (!key) {
-        alert('Для загрузки паролей из JSON необходим установленный ключ шифрования');
-        openKeyModal();
-        return;
+async function api(path, method = 'GET', data) {
+    const headers = { 'X-Encrypt-Key': key, 'X-Key-Encoding': 'hex' };
+    if (data !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        headers['If-Match'] = revision;
     }
-    document.getElementById('importHelpModal').classList.add('active');
+    const response = await fetch('/api/passwords' + path, {
+        method, headers, body: JSON.stringify(data), cache: 'no-store',
+    });
+    const body = await response.json();
+    if (!response.ok) {
+        throw new Error(typeof body.detail === 'string' ? body.detail : 'Ошибка запроса');
+    }
+    return { body, revision: response.headers.get('ETag') };
 }
 
-function closeImportHelpModal() {
-    document.getElementById('importHelpModal').classList.remove('active');
+const table = $('records').closest('table');
+const headers = [...table.querySelectorAll('th')];
+const columns = [...table.querySelectorAll('col')];
+const minimumWidths = [100, 110, 125, 172, 100, 88, 140];
+const maximumWidth = 720;
+const widthPreference = 'passreader.columnWidths';
+let columnWidths;
+
+try {
+    const saved = JSON.parse(localStorage.getItem(widthPreference));
+    if (Array.isArray(saved) && saved.length === columns.length &&
+        saved.every((width, index) => Number.isInteger(width) && width >= minimumWidths[index] && width <= maximumWidth)) {
+        columnWidths = saved;
+    }
+} catch {
+    // Column resizing also works when settings storage is unavailable.
 }
 
-function confirmImportJson() {
-    closeImportHelpModal();
-    const input = document.getElementById('importPasswordsFile');
-    if (input) {
-        input.click();
+function applyColumnWidths() {
+    if (!columnWidths) return;
+    let total = 0;
+    for (const [index, column] of columns.entries()) {
+        const width = headers[index].hidden ? 0 : columnWidths[index];
+        column.style.width = `${width}px`;
+        headers[index].querySelector('.column-resize').setAttribute('aria-valuenow', columnWidths[index]);
+        total += width;
     }
+    table.style.width = `${total}px`;
+    table.classList.add('columns-sized');
 }
 
-async function handlePasswordsFileImport(input) {
-    const key = getEncryptKey();
-    if (!key) {
-        alert('Для загрузки паролей из JSON необходим установленный ключ шифрования');
-        openKeyModal();
-        input.value = '';
-        return;
-    }
+function resizeColumn(index, width) {
+    columnWidths ??= headers.map((header, position) => Math.round(
+        Math.min(maximumWidth, Math.max(minimumWidths[position], header.getBoundingClientRect().width)),
+    ));
+    const next = Math.min(maximumWidth, Math.max(minimumWidths[index], Math.round(width)));
+    columnWidths[index] = next;
+    applyColumnWidths();
+}
 
-    const file = input.files[0];
-    if (!file) {
-        input.value = '';
-        return;
-    }
-
-    setLoading('importJsonBtn', true, 'Импорт паролей...');
-
+function saveColumnWidths() {
+    if (!columnWidths) return;
     try {
-        const text = await file.text();
-        if (!text.trim()) {
-            throw new Error('Файл пуст');
-        }
+        localStorage.setItem(widthPreference, JSON.stringify(columnWidths));
+    } catch {
+        // Keep the current widths for this session.
+    }
+}
 
-        let importedPasswords;
+for (const [index, header] of headers.entries()) {
+    const grip = element('span', '', 'column-resize');
+    grip.tabIndex = 0;
+    grip.setAttribute('role', 'separator');
+    grip.setAttribute('aria-orientation', 'vertical');
+    grip.setAttribute('aria-label', `Ширина столбца «${header.textContent.trim()}»`);
+    grip.setAttribute('aria-valuemin', minimumWidths[index]);
+    grip.setAttribute('aria-valuemax', maximumWidth);
+    grip.title = 'Перетащите границу или используйте ← →';
+    header.append(grip);
+    const observer = new ResizeObserver(() => {
+        if (!header.offsetWidth || columnWidths) return;
+        const width = Math.min(maximumWidth, Math.max(minimumWidths[index], header.offsetWidth));
+        grip.setAttribute('aria-valuenow', width);
+    });
+    observer.observe(header);
+
+    let drag;
+    grip.addEventListener('pointerdown', event => {
+        if (!event.isPrimary || event.button !== 0) return;
+        event.preventDefault();
+        grip.focus({ preventScroll: true });
+        drag = { x: event.clientX, width: header.getBoundingClientRect().width };
+        grip.setPointerCapture(event.pointerId);
+        table.classList.add('columns-dragging');
+    });
+    grip.addEventListener('pointermove', event => {
+        if (!drag || !grip.hasPointerCapture(event.pointerId)) return;
+        if (event.clientX === drag.x && !drag.moved) return;
+        drag.moved = true;
+        resizeColumn(index, drag.width + event.clientX - drag.x);
+    });
+    grip.addEventListener('lostpointercapture', () => {
+        drag = undefined;
+        table.classList.remove('columns-dragging');
+        saveColumnWidths();
+    });
+    grip.addEventListener('keydown', event => {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+        event.preventDefault();
+        const step = event.shiftKey ? 32 : 8;
+        resizeColumn(index, (columnWidths?.[index] ?? header.getBoundingClientRect().width) +
+            (event.key === 'ArrowRight' ? step : -step));
+        saveColumnWidths();
+    });
+}
+
+
+function updateGroups() {
+    const filter = $('group-filter');
+    const previous = filter.value;
+    const groups = [...new Set(records.map(item => item.group).filter(Boolean))].sort(collator.compare);
+    filter.replaceChildren(new Option('Все группы', ''), ...groups.map(group => new Option(group, group)));
+    if (groups.includes(previous)) filter.value = previous;
+    filter.hidden = groups.length === 0;
+    $('groups').replaceChildren(...groups.map(group => new Option(group)));
+    document.querySelector('th[data-group-column]').hidden = filter.hidden;
+    if (filter.hidden && sortField === 'group') sortField = '';
+    applyColumnWidths();
+}
+
+function render() {
+    const terms = $('search').value.toLocaleLowerCase().trim().split(/\s+/);
+    const group = $('group-filter').value;
+    const visible = records.map((item, index) => ({ item, index })).filter(({ item }) => {
+        const searchable = [item.name, item.login, item.email, item.group, item.comment]
+            .join(' ').toLocaleLowerCase();
+        return (!group || item.group === group) && terms.every(term => searchable.includes(term));
+    });
+    if (sortField) {
+        visible.sort(({ item: left }, { item: right }) => {
+            const a = String(left[sortField] ?? '').trim();
+            const b = String(right[sortField] ?? '').trim();
+            if (!a || !b) return Number(!a) - Number(!b);
+            return sortDirection * collator.compare(a, b);
+        });
+    }
+    for (const control of document.querySelectorAll('[data-sort]')) {
+        const heading = control.parentElement;
+        const active = control.dataset.sort === sortField;
+        if (active) heading.setAttribute('aria-sort', sortDirection === 1 ? 'ascending' : 'descending');
+        else heading.removeAttribute('aria-sort');
+        control.lastElementChild.textContent = active ? (sortDirection === 1 ? '↑' : '↓') : '↕';
+    }
+    $('count').textContent = visible.length === records.length
+        ? `Записей: ${records.length}` : `${visible.length} из ${records.length}`;
+    $('empty').hidden = visible.length > 0;
+    $('empty').textContent = records.length ? 'Ничего не найдено' : 'Добавьте первую запись';
+    const rows = document.createDocumentFragment();
+    for (const { item, index } of visible) rows.append(recordRow(item, index));
+    $('records').replaceChildren(rows);
+}
+
+function copyButton(value, label) {
+    const control = button('⧉', () => copy(value), 'cell-button cell-copy');
+    control.title = `Копировать: ${label}`;
+    control.setAttribute('aria-label', control.title);
+    return control;
+}
+
+function recordRow(item, index) {
+    const row = element('tr');
+    const name = element('td', item.name || 'Без названия', 'record-name');
+    row.append(name, textCell(item.login, 'Логин'), textCell(item.email, 'Почта'));
+    const password = element('td');
+    if (item.password) {
+        const tools = element('div', '', 'cell-with-tools');
+        const text = element('span', '••••••••', 'cell-value record-secret');
+        let shown = false;
+        const reveal = button('Показать', () => {
+            shown = !shown;
+            text.textContent = shown ? item.password : '••••••••';
+            reveal.textContent = shown ? 'Скрыть' : 'Показать';
+            text.classList.toggle('is-revealed', shown);
+        }, 'cell-button');
+        tools.append(text, reveal, copyButton(item.password, 'Пароль'));
+        password.append(tools);
+    }
+    row.append(password);
+    const comment = element('td', '', 'cell-comment');
+    const note = String(item.comment ?? '');
+    if (note.length > 100 || note.includes('\n')) {
+        const details = element('details');
+        const excerpt = note.replace(/\s+/g, ' ').slice(0, 68);
+        details.append(element('summary', excerpt + '…'), element('div', note, 'cell-value'));
+        comment.append(details);
+    } else {
+        comment.textContent = note;
+    }
+    row.append(comment);
+    const group = element('td', item.group ?? '');
+    group.hidden = $('group-filter').hidden;
+    row.append(group);
+    const actions = element('td');
+    const tools = element('div', '', 'cell-actions');
+    tools.append(button('Изменить', () => openEditor(index), 'cell-button'));
+    tools.append(button('Удалить', () => {
+        if (!confirm(`Удалить «${item.name || 'Без названия'}»?`)) return;
+        task(async () => {
+            await api('', 'DELETE', { index });
+            await refresh();
+            notice('Запись удалена');
+        });
+    }, 'cell-button danger'));
+    actions.append(tools);
+    row.append(actions);
+    return row;
+}
+
+function textCell(value, label) {
+    const cell = element('td');
+    if (value) {
+        const tools = element('div', '', 'cell-with-tools');
+        const text = element('span', value, 'cell-value');
+        text.title = value;
+        tools.append(text, copyButton(value, label));
+        cell.append(tools);
+    }
+    return cell;
+}
+
+async function copy(value) {
+    try {
+        await navigator.clipboard.writeText(String(value));
+        notice('Скопировано');
+    } catch {
+        notice('Браузер не разрешил копирование');
+    }
+}
+
+
+
+async function refresh() {
+    const snapshot = await api('');
+    records = snapshot.body;
+    revision = snapshot.revision;
+    updateGroups();
+    render();
+}
+
+function setLocked(locked) {
+    $('unlock').hidden = !locked;
+    $('vault').hidden = locked;
+    $('vault-tools').hidden = locked;
+}
+
+$('unlock').addEventListener('submit', event => {
+    event.preventDefault();
+    const input = $('key');
+    const entered = input.value.trim();
+    if (!entered) {
+        notice('Введите мастер-ключ');
+        return;
+    }
+    task(async () => {
+        key = Array.from(new TextEncoder().encode(entered), byte => byte.toString(16).padStart(2, '0')).join('');
         try {
-            importedPasswords = JSON.parse(text);
-        } catch (parseError) {
-            throw new Error('Некорректный JSON формат: ' + parseError.message);
+            await refresh();
+        } catch (error) {
+            key = '';
+            throw error;
         }
-
-        if (!Array.isArray(importedPasswords)) {
-            throw new Error('Файл должен содержать массив паролей');
-        }
-
-        if (!confirm(`Вы уверены, что хотите импортировать ${importedPasswords.length} записей паролей? Текущие данные будут заменены.`)) {
-            input.value = '';
-            setLoading('importJsonBtn', false);
-            return;
-        }
-
-        const resp = await fetch('/api/passwords/import', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'X-Encrypt-Key': key
-            },
-            body: JSON.stringify(importedPasswords)
-        });
-
-        if (resp.ok) {
-            const result = await resp.json();
-            await loadPasswords();
-            showSaveNotification('✅ Импорт завершён');
-            alert(`✅ Успешно импортировано ${result.count || importedPasswords.length} записей паролей`);
-        } else {
-            let detail = '';
-            try {
-                const errorBody = await resp.json();
-                detail = errorBody && errorBody.detail ? String(errorBody.detail) : '';
-            } catch (e) {
-                // ignore
-            }
-            throw new Error(detail || 'Ошибка сервера при импорте');
-        }
-    } catch (e) {
-        console.error('Error importing passwords:', e);
-        alert('❌ Ошибка при импорте паролей: ' + e.message);
-    } finally {
         input.value = '';
-        setLoading('importJsonBtn', false);
-    }
+        setLocked(false);
+        $('status').hidden = true;
+        $('search').disabled = false;
+        $('search').focus();
+    });
+});
+
+$('lock').addEventListener('click', () => {
+    key = revision = '';
+
+    records = [];
+    editor.close();
+    form.reset();
+    $('search').value = '';
+    $('file-menu').open = false;
+    $('status').hidden = true;
+    updateGroups();
+    render();
+    setLocked(true);
+    $('key').focus();
+});
+
+function openEditor(index) {
+    editing = index;
+    const item = records[index];
+    $('editor-title').textContent = item ? 'Изменить запись' : 'Новая запись';
+    for (const field of Object.keys(fields)) form.elements[field].value = item?.[field] ?? '';
+    editor.showModal();
+    form.elements.name.focus();
 }
 
-// ========== Инициализация ==========
+editor.addEventListener('cancel', event => {
+    if (busy) event.preventDefault();
+});
+editor.addEventListener('close', () => form.reset());
+$('cancel').addEventListener('click', () => editor.close());
+$('add').addEventListener('click', () => openEditor(null));
+$('refresh').addEventListener('click', () => task(refresh));
+$('search').addEventListener('input', render);
+$('group-filter').addEventListener('change', render);
 
-document.addEventListener('DOMContentLoaded', () => {
-    updateKeyStatus(!!getEncryptKey());
-    loadPasswords();
+for (const control of document.querySelectorAll('[data-sort]')) {
+    control.addEventListener('click', () => {
+        const field = control.dataset.sort;
+        if (sortField !== field) {
+            sortField = field;
+            sortDirection = 1;
+        } else if (sortDirection === 1) {
+            sortDirection = -1;
+        } else {
+            sortField = '';
+        }
+        render();
+    });
+}
 
-    const searchInput = document.getElementById('passwordSearchInput');
-    if (searchInput) {
-        searchInput.addEventListener('input', applyPasswordFilter);
+form.addEventListener('submit', event => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(form));
+    data.name = data.name.trim();
+    if (!data.name) {
+        form.elements.name.focus();
+        return;
     }
+    task(async () => {
+        const previous = records[editing] || {};
+        await api('/item', 'POST', { ...previous, ...data, _index: editing });
 
-    // Разворачиваем длинные значения по клику на ячейку.
-    const passwordsBody = document.getElementById('passwordsBody');
-    if (passwordsBody) {
-        passwordsBody.addEventListener('click', e => {
-            if (e.target.closest('button')) return;
-            const cell = e.target.closest('.clickable-cell');
-            if (cell) cell.classList.toggle('expanded');
-        });
-    }
+        editor.close();
+        await refresh();
+        notice('Запись сохранена');
+    });
 });
 
-// Обработчики для модального окна ключа
-document.getElementById('modalKeyInput').addEventListener('keypress', e => {
-    if (e.key === 'Enter') saveKey();
+$('export').addEventListener('click', () => {
+    $('file-menu').open = false;
+    if (!confirm('Экспортировать записи в JSON с открытыми паролями?')) return;
+    task(async () => {
+        const { body } = await api('');
+        const url = URL.createObjectURL(new Blob([JSON.stringify(body, null, 2)], { type: 'application/json' }));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'passwords.json';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        notice('Экспорт завершён');
+    });
 });
 
-document.getElementById('keyModal').addEventListener('click', e => {
-    if (e.target === e.currentTarget) closeKeyModal();
+$('import').addEventListener('click', () => {
+    $('file-menu').open = false;
+    $('file').click();
 });
+$('file').addEventListener('change', () => {
+    const [file] = $('file').files;
+    $('file').value = '';
+    if (!file || !key) return;
+    task(async () => {
+        let data;
+        try {
+            data = JSON.parse(await file.text());
+        } catch {
+            throw new Error('Не удалось прочитать JSON');
+        }
+        if (!Array.isArray(data) || !data.every(item => typeof item?.name === 'string' && item.name.trim())) {
+            throw new Error('Нужен массив записей с полем name');
+        }
+        if (!confirm(`Заменить все текущие записи? Записей в файле: ${data.length}.`)) return;
+        await api('/import', 'POST', data);
 
-// Обработчики для модального окна пароля
-document.getElementById('passwordModalNameInput').addEventListener('keypress', e => {
-    if (e.key === 'Enter') savePasswordModal();
+        await refresh();
+        notice('Импорт завершён');
+    });
 });
-
-document.getElementById('passwordModal').addEventListener('click', e => {
-    if (e.target === e.currentTarget) closePasswordModal();
-});
-
-document.getElementById('importHelpModal').addEventListener('click', e => {
-    if (e.target === e.currentTarget) closeImportHelpModal();
-});
-
-// Глобальные функции для onclick обработчиков
-window.saveKey = saveKey;
-window.openKeyModal = openKeyModal;
-window.closeKeyModal = closeKeyModal;
-window.showSaveNotification = showSaveNotification;
-window.toggleKeyVisibility = toggleKeyVisibility;
-window.togglePassword = togglePassword;
-window.showPasswordForm = showPasswordForm;
-window.deletePassword = deletePassword;
-window.editPassword = editPassword;
-window.loadPasswords = loadPasswords;
-window.openPasswordModal = openPasswordModal;
-window.closePasswordModal = closePasswordModal;
-window.togglePasswordModalVisibility = togglePasswordModalVisibility;
-window.savePasswordModal = savePasswordModal;
-window.exportPasswordsJson = exportPasswordsJson;
-window.importPasswordsJson = importPasswordsJson;
-window.confirmImportJson = confirmImportJson;
-window.closeImportHelpModal = closeImportHelpModal;
-window.handlePasswordsFileImport = handlePasswordsFileImport;
-window.copyToClipboard = copyToClipboard;
-window.copyFromSource = copyFromSource;

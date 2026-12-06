@@ -1,26 +1,4 @@
-"""
-Модуль шифрования/дешифрования данных: SHA-256-CTR + HMAC-SHA256.
-
-Алгоритм:
-  1. Мастер-ключ (из памяти пользователя) + соль (из salt.bin) -> PBKDF2-HMAC-SHA256
-     с 600 000 итераций -> 32-байтовый ключ.
-  2. Из ключа выводятся два подключа:
-     - enc_key = HMAC-SHA256(key, b"enc") — для шифрования
-     - mac_key = HMAC-SHA256(key, b"mac") — для аутентификации
-  3. Шифрование: SHA-256 в режиме CTR (keystream = SHA256(enc_key + nonce + counter))
-     XOR с открытым текстом. Не подвержен bias-атакам RC4.
-  4. Аутентификация: HMAC-SHA256(mac_key, nonce + ciphertext) — защита от подделки.
-  5. Формат: "secure:" + base64(nonce[16] + hmac[32] + ciphertext)
-
-Безопасность:
-  - 600 000 итераций PBKDF2 (OWASP 2023) замедляют офлайн-брутфорс.
-  - Случайная соль в salt.bin предотвращает предвычисленные радужные таблицы.
-  - Разделение ключей (enc/mac) исключает проблемы переиспользования.
-  - Уникальный nonce (16 байт) для каждого шифрования.
-  - HMAC проверяется ДО дешифрования (защита от oracle-атак).
-  - Ключ выводится один раз за запрос, переиспользуется для всех полей.
-  - Не использует внешних библиотек — только стандартная библиотека Python.
-"""
+"""Поддержка существующего формата шифрования secure:."""
 
 import base64
 import hashlib
@@ -37,9 +15,7 @@ HMAC_SIZE = 32             # SHA-256 output
 KEY_SIZE = 32              # 256-bit ключ
 PBKDF2_ITERATIONS = 600_000  # Рекомендация OWASP 2023
 
-# Захардкоженная соль для PBKDF2.
-# Не является секретом — её задача лишь в том, чтобы сделать уникальной
-# для данного проекта. 600 000 итераций делают радужные таблицы непрактичными.
+# Фиксированная соль формата secure:.
 _PBKDF2_SALT = b"pm_v2_a8f3k2x9q7m1c4r6t0z5w8e3y6u1i4o7p2a5d8f3h6j9l2"
 
 def derive_key(master_key: str, salt: bytes = None) -> bytes:
@@ -103,9 +79,6 @@ def encrypt_field(key_bytes: bytes, value: Optional[str]) -> Optional[str]:
     """
     if value is None or value == "":
         return None
-
-    if is_encrypted_value(value):
-        return value
 
     enc_key, mac_key = _derive_subkeys(key_bytes)
 
